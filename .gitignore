@@ -1,0 +1,11 @@
+.env
+node_modules/
+dist/
+target/
+supervisor/overworldd
+servers/
+backups/
+*.jar
+*.log
+*.sock
+*.tsbuildinfo
