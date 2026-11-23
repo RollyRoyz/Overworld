@@ -24,6 +24,7 @@ typedef struct {
   int in, out, backup, phase, failed;
   pid_t pid;
   time_t deadline;
+  time_t probe, empty_since, response_due;
 } Server;
 typedef struct {
   int fd;
@@ -34,6 +35,54 @@ typedef struct {
 static Server servers[COUNT];
 static Client clients[CLIENTS];
 static int queue, quitting;
+static unsigned idle_seconds;
+static void stop(Server *s);
+
+// Only trust a server-thread response to a recent list command.
+static void observe(Server *s, size_t end, time_t t) {
+  size_t start = end;
+  while (start && s->log[start - 1] != '\n')
+    start--;
+  if (end - start >= 512)
+    return;
+  char line[512];
+  memcpy(line, s->log + start, end - start);
+  line[end - start] = 0;
+  char *msg = strstr(line, "[Server thread/INFO]: ");
+  if (!msg)
+    return;
+  msg += strlen("[Server thread/INFO]: ");
+  if (strstr(msg, " joined the game"))
+    s->empty_since = 0;
+  if (!s->response_due || s->response_due < t || strncmp(msg, "There are ", 10))
+    return;
+  s->response_due = 0;
+  if (strncmp(msg, "There are 0 of a max of ", strlen("There are 0 of a max of "))) {
+    s->empty_since = 0;
+    return;
+  }
+  if (!s->empty_since)
+    s->empty_since = t;
+  if (t - s->empty_since >= idle_seconds)
+    stop(s);
+}
+
+// The operator must preconfigure a delegated, limited cgroup per port.
+static void join_group(const char *port) {
+  const char *base = getenv("CGROUP_ROOT");
+  if (!base || !*base)
+    return;
+  char path[4096];
+  if (snprintf(path, sizeof path, "%s/%s/cgroup.procs", base, port) >=
+      (int)sizeof path)
+    _exit(1);
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0 || write(fd, "0", 1) != 1) {
+    perror("cgroup assignment");
+    _exit(1);
+  }
+  close(fd);
+}
 
 static time_t now(void) {
   struct timespec ts;
@@ -64,6 +113,10 @@ static void drain(Server *s) {
       s->len -= drop;
     }
     memcpy(s->log + s->len, buf, n);
+    if (idle_seconds && !s->phase && !s->backup)
+      for (ssize_t j = 0; j < n; j++)
+        if (buf[j] == '\n')
+          observe(s, s->len + j, now());
     s->len += n;
   }
 }
@@ -98,6 +151,7 @@ static int launch(Server *s, int slot, int heap, int backup) {
       execlp("tar", "tar", "-czf", "-", "--", s->name, NULL);
     } else {
       snprintf(port, sizeof port, "%d", 25565 + slot);
+      join_group(port);
       snprintf(mem, sizeof mem, "-Xmx%dM", heap);
       if (chdir(s->name)) {
         perror("world directory");
@@ -120,6 +174,8 @@ static int launch(Server *s, int slot, int heap, int backup) {
   s->in = input[1];
   s->out = output[0];
   s->backup = backup;
+  s->probe = now() + 1;
+  s->empty_since = s->response_due = 0;
   s->phase = s->failed = s->len = 0;
   fcntl(s->in, F_SETFL, O_NONBLOCK);
   fcntl(s->out, F_SETFL, O_NONBLOCK);
@@ -234,6 +290,12 @@ static void receive(Client *c) {
   c->fd = 0;
 }
 int main(int argc, char **argv) {
+  const char *idle = getenv("IDLE_SECONDS");
+  if (idle && *idle) {
+    if (strspn(idle, "0123456789") != strlen(idle) || strlen(idle) > 6)
+      return 2;
+    idle_seconds = atoi(idle);
+  }
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
   if (argc != 2 || strlen(argv[1]) >= sizeof addr.sun_path)
     return 2;
@@ -302,6 +364,16 @@ int main(int argc, char **argv) {
         live++;
         if (quitting)
           stop(s);
+        if (idle_seconds && !s->backup && !s->phase && t >= s->probe) {
+          if (s->response_due)
+            s->empty_since = 0;
+          unsigned period = idle_seconds < 30 ? idle_seconds : 30;
+          if (write(s->in, "list\n", 5) == 5)
+            s->response_due = t + (period < 5 ? period : 5);
+          else
+            s->empty_since = 0;
+          s->probe = t + period;
+        }
         if (s->phase && t >= s->deadline) {
           kill(s->pid, s->phase == 1 ? SIGTERM : SIGKILL);
           s->phase = 2;

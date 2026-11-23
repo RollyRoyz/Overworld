@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as d:
 echo ready
 while read -r cmd; do
  case "$cmd" in
+ list) echo "[Server thread/INFO]: There are 0 of a max of 20 players online:" ;;
  stop) exit 0 ;;
  crash) exit 42 ;;
  flood) yes X | head -c 1000000; echo done ;;
@@ -70,3 +71,17 @@ done
         proc.terminate()
         assert proc.wait(5)==0
     print('Lifecycle, stalled client, log flood, crash, restart and backup passed')
+    for settings, expected in [({'IDLE_SECONDS':'1'},'offline'),
+                               ({'CGROUP_ROOT':str(root/'missing')},'failed')]:
+        proc = subprocess.Popen([str(Path('overworldd').resolve()),str(root/'control')],
+            cwd=worlds,env=dict(os.environ,PATH=d+':'+os.environ['PATH'],**settings))
+        try:
+            for _ in range(100):
+                if (root/'control').exists(): break
+                time.sleep(.02)
+            assert call('START a 25565 512')=='OK\n'
+            until('STATUS a 25565',expected)
+        finally:
+            proc.terminate()
+            assert proc.wait(5)==0
+    print('Idle shutdown and missing cgroup rejection passed')
