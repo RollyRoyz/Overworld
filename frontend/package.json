@@ -2,7 +2,18 @@
   "name": "overworld-dashboard",
   "private": true,
   "type": "module",
-  "scripts": {"build": "tsc --noEmit && vite build"},
-  "dependencies": {"react":"^19.2.0","react-dom":"^19.2.0","lucide-react":"^0.468.0"},
-  "devDependencies": {"@types/react":"^19","@types/react-dom":"^19","typescript":"^5.9","vite":"^7.3.0"}
+  "scripts": {
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "lucide-react": "^0.468.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5.9",
+    "vite": "^7.3.0"
+  }
 }
