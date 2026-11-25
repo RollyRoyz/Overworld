@@ -6,3 +6,5 @@
 servers
 backups
 **/*.jar
+backend/target-api
+supervisor/overworldd

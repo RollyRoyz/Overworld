@@ -1,0 +1,52 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: overworld
+    volumes:
+      - registry:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "overworld"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  supervisor:
+    build:
+      context: .
+      target: supervisor
+    stop_grace_period: 80s
+    environment:
+      IDLE_SECONDS: "${IDLE_SECONDS:-0}"
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/overworld/control"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - control:/run/overworld
+      - ./servers:/data/servers
+      - ./backups:/data/backups
+    ports:
+      - "127.0.0.1:25565-25574:25565-25574"
+  api:
+    build:
+      context: .
+      target: api
+    depends_on:
+      db:
+        condition: service_healthy
+      supervisor:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${DB_PASSWORD}@db/overworld
+      ADMIN_KEY: ${ADMIN_KEY:?set ADMIN_KEY}
+      FRIEND_KEY: ${FRIEND_KEY:-}
+      BIND: 0.0.0.0:8080
+    volumes:
+      - control:/run/overworld
+    ports:
+      - "127.0.0.1:8080:8080"
+volumes:
+  control:
+  registry:

@@ -9,3 +9,4 @@ backups/
 *.log
 *.sock
 *.tsbuildinfo
+backend/target-api
