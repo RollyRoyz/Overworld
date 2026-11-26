@@ -1,0 +1,17 @@
+[Unit]
+Description=Overworld dashboard and API
+After=network.target postgresql.service overworldd.service
+Wants=overworldd.service
+
+[Service]
+User=overworld
+Group=overworld
+WorkingDirectory=/opt/overworld
+EnvironmentFile=/etc/overworld/api.env
+ExecStart=/opt/overworld/overworld
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

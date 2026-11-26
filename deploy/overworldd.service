@@ -1,0 +1,19 @@
+[Unit]
+Description=Overworld Minecraft process supervisor
+After=local-fs.target
+
+[Service]
+User=overworld
+Group=overworld
+WorkingDirectory=/var/lib/overworld/servers
+RuntimeDirectory=overworld
+RuntimeDirectoryMode=0700
+EnvironmentFile=-/etc/overworld/supervisor.env
+ExecStart=/opt/overworld/overworldd /run/overworld/control
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=80
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
