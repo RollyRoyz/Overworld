@@ -15,9 +15,13 @@
 #include <time.h>
 #include <unistd.h>
 
+// Follow a Start click through receive() -> request() -> launch().
+// Rust sends commands over a local socket. Java handles player connections.
 #define COUNT 10
 #define CLIENTS 64
 #define TAIL 16384
+// One slot per game port. A slot owns at most one child (Java or tar).
+// The parent writes commands to in and reads combined stdout/stderr from out.
 typedef struct {
   char name[33], log[TAIL];
   size_t len;
@@ -97,6 +101,8 @@ static void watch(int fd, int id) {
   }
 }
 static void drain(Server *s) {
+  // Keep reading even with no console viewers so a full pipe won't stall Java.
+  // Limit work per event so a noisy server can't monopolize the event loop.
   char buf[4096];
   for (int i = 0; i < 16 && s->out >= 0; i++) {
     ssize_t n = read(s->out, buf, sizeof buf);
@@ -108,6 +114,7 @@ static void drain(Server *s) {
       break;
     }
     if (s->len + n > TAIL) {
+      // Discard the oldest bytes to make room for the latest console output.
       size_t drop = s->len + n - TAIL;
       memmove(s->log, s->log + drop, s->len - drop);
       s->len -= drop;
@@ -121,6 +128,8 @@ static void drain(Server *s) {
   }
 }
 static int launch(Server *s, int slot, int heap, int backup) {
+  // Create both pipes before fork so parent and child inherit both ends.
+  // Each array holds [read end, write end].
   int input[2], output[2];
   if (pipe2(input, O_CLOEXEC))
     return -1;
@@ -131,10 +140,14 @@ static int launch(Server *s, int slot, int heap, int backup) {
   }
   pid_t pid = fork();
   if (pid == 0) {
+    // Child only. Undo the supervisor's signal settings before starting Java
+    // or tar, so a later SIGTERM can reach the program normally.
     sigset_t empty;
     sigemptyset(&empty);
     sigprocmask(SIG_SETMASK, &empty, NULL);
     signal(SIGPIPE, SIG_DFL);
+    // Wire stdin (0) to the command pipe and stdout/stderr (1, 2) to the
+    // log pipe. These duplicates survive exec. O_CLOEXEC closes the originals.
     dup2(input[0], 0);
     dup2(output[1], 1);
     dup2(output[1], 2);
@@ -147,22 +160,32 @@ static int launch(Server *s, int slot, int heap, int backup) {
         perror("backup");
         _exit(1);
       }
+      // tar writes the archive to stdout. Keep stderr on the log pipe.
       dup2(fd, 1);
       execlp("tar", "tar", "-czf", "-", "--", s->name, NULL);
     } else {
       snprintf(port, sizeof port, "%d", 25565 + slot);
       join_group(port);
       snprintf(mem, sizeof mem, "-Xmx%dM", heap);
+      // Only the child changes directory. Each JVM finds its own server.jar,
+      // server.properties and world files relative to that directory.
       if (chdir(s->name)) {
         perror("world directory");
         _exit(1);
       }
+      // Example command: java -Xmx2048M -jar server.jar --port 25565 nogui
+      // execlp searches PATH for the first "java". The second is argv[0].
+      // NULL ends the argument list. On success this same PID now runs the
+      // JVM, which loads server.jar and starts Minecraft's network listener.
       execlp("java", "java", mem, "-jar", "server.jar", "--port", port, "nogui",
              NULL);
     }
+    // Only a failed exec returns here. Report it through the log pipe.
     perror("exec");
     _exit(127);
   }
+  // Parent side. Closing our copy of the output writer lets read() see EOF
+  // when the child exits and closes the remaining writer.
   close(input[0]);
   close(output[1]);
   if (pid < 0) {
@@ -170,6 +193,8 @@ static int launch(Server *s, int slot, int heap, int backup) {
     close(output[0]);
     return -1;
   }
+  // Record the child immediately so a second START cannot launch a duplicate.
+  // Minecraft may still be loading the world or may fail during startup.
   s->pid = pid;
   s->in = input[1];
   s->out = output[0];
@@ -177,12 +202,16 @@ static int launch(Server *s, int slot, int heap, int backup) {
   s->probe = now() + 1;
   s->empty_since = s->response_due = 0;
   s->phase = s->failed = s->len = 0;
+  // Only the supervisor's pipe ends are nonblocking. One slow JVM must
+  // leave the event loop free to handle other servers and API requests.
   fcntl(s->in, F_SETFL, O_NONBLOCK);
   fcntl(s->out, F_SETFL, O_NONBLOCK);
   watch(s->out, slot);
   return 0;
 }
 static void stop(Server *s) {
+  // Give Minecraft time to save its world. The main loop checks the deadline
+  // and escalates to SIGTERM, then SIGKILL, if the child is still alive.
   if (!s->pid || s->phase)
     return;
   if (!s->backup)
@@ -191,6 +220,8 @@ static void stop(Server *s) {
   s->deadline = now() + 60;
 }
 static void reap(void) {
+  // Several exits can produce one SIGCHLD. Collect every exited child
+  // without waiting for any JVM that is still running.
   int status;
   pid_t pid;
   while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
@@ -207,6 +238,8 @@ static void reap(void) {
       }
 }
 static long rss(pid_t pid) {
+  // statm's second field counts resident pages across the whole process.
+  // Convert to KiB for the API. The JVM also uses memory outside its heap.
   if (!pid)
     return 0;
   char path[64];
@@ -231,6 +264,7 @@ static void request(int fd, char *line) {
   if (sscanf(line, "%9s %32[a-z0-9_-] %5[0-9]%n", op, name, port, &pos) != 3 ||
       (line[pos] && line[pos] != ' '))
     goto invalid;
+  // For example, START survival 25565 2048 selects slot 0 with a 2048 MiB heap.
   int i = atoi(port) - 25565;
   if (i < 0 || i >= COUNT)
     goto invalid;
@@ -273,6 +307,8 @@ static void request(int fd, char *line) {
   send(fd, reply, strlen(reply), 0);
 }
 static void receive(Client *c) {
+  // A stream read may return only part of a command. Keep accumulating
+  // bytes until the newline, then close after one reply so Rust sees EOF.
   ssize_t n = read(c->fd, c->line + c->len, sizeof c->line - c->len);
   if (n < 0 && errno == EAGAIN)
     return;
@@ -304,6 +340,8 @@ int main(int argc, char **argv) {
   int lock = open(".overworld.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
   if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
     return 1;
+  // Block these signals so signalfd can deliver them through the same epoll
+  // loop as console output and API traffic. Only that loop updates the slots.
   sigset_t mask;
   sigemptyset(&mask);
   sigaddset(&mask, SIGCHLD);
@@ -319,12 +357,15 @@ int main(int argc, char **argv) {
     return 1;
   }
   queue = epoll_create1(EPOLL_CLOEXEC);
+  // Event IDs index server pipes first, then API clients. The final two
+  // IDs identify the listening socket and the signal descriptor.
   watch(listener, COUNT + CLIENTS);
   watch(sig, COUNT + CLIENTS + 1);
   for (int i = 0; i < COUNT; i++)
     servers[i].out = -1;
   for (;;) {
     struct epoll_event ev;
+    // Wake at least every 250 ms even on a quiet host to check deadlines.
     if (epoll_wait(queue, &ev, 1, 250) > 0) {
       unsigned id = ev.data.u32;
       if (id < COUNT)
@@ -365,6 +406,7 @@ int main(int argc, char **argv) {
         if (quitting)
           stop(s);
         if (idle_seconds && !s->backup && !s->phase && t >= s->probe) {
+          // An unanswered list command breaks the streak of empty reports.
           if (s->response_due)
             s->empty_since = 0;
           unsigned period = idle_seconds < 30 ? idle_seconds : 30;

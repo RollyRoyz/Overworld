@@ -4,7 +4,10 @@ use tokio::{
     time::{timeout, Duration},
 };
 
+/// Send one command to overworldd over its Unix socket (see docs/protocol.md).
 pub async fn rpc(socket: &str, line: String) -> Result<String, &'static str> {
+    // The C parser treats newline as the end of a request and NUL as the
+    // end of a string. Reject both inside user-supplied console commands.
     if line.len() > 1022 || line.contains(['\n', '\r', '\0']) {
         return Err("Invalid command");
     }
@@ -12,9 +15,13 @@ pub async fn rpc(socket: &str, line: String) -> Result<String, &'static str> {
         let mut stream = UnixStream::connect(socket).await?;
         stream.write_all(format!("{line}\n").as_bytes()).await?;
         let mut data = Vec::new();
+        // The supervisor closes after replying. Read through EOF with a
+        // bound large enough for the OK header and the 16 KiB console tail.
         stream.take(16388).read_to_end(&mut data).await?;
         Ok::<_, std::io::Error>(String::from_utf8_lossy(&data).into_owned())
     };
+    // A timeout can happen after the supervisor has already acted. Check
+    // STATUS before retrying a command that might have side effects.
     let data = timeout(Duration::from_secs(2), request)
         .await
         .map_err(|_| "Timeout")?

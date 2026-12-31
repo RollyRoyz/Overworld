@@ -26,6 +26,7 @@ const FORBIDDEN: Error = (StatusCode::FORBIDDEN, "Administrator access required"
 const DB: Error = (StatusCode::SERVICE_UNAVAILABLE, "Registry unavailable");
 
 impl Config {
+    // Ok(true) is an admin, Ok(false) is a friend. Invalid keys return Err.
     fn role(&self, token: &str) -> Result<bool, Error> {
         if self.admin.as_bytes().ct_eq(token.as_bytes()).into() {
             Ok(true)
@@ -61,6 +62,8 @@ struct Server {
     port: i32,
     heap: i32,
 }
+// Registration stores metadata only. The operator supplies the world
+// directory and server.jar before the supervisor can launch Minecraft.
 async fn register(
     State(c): State<App>,
     h: HeaderMap,
@@ -94,6 +97,8 @@ async fn list(State(c): State<App>, h: HeaderMap) -> Result<Json<Value>, Error> 
             .fetch_all(&c.pool)
             .await
             .map_err(|_| DB)?;
+    // PostgreSQL keeps configuration across restarts. Ask the supervisor
+    // for each current PID, process state and resident memory reading.
     let mut servers = vec![];
     for (name, port, heap) in rows {
         let result = rpc(&c.socket, format!("STATUS {name} {port}"))
@@ -111,6 +116,8 @@ async fn list(State(c): State<App>, h: HeaderMap) -> Result<Json<Value>, Error> 
     }
     Ok(Json(json!({"admin":admin,"servers":servers})))
 }
+// POST /api/servers/survival/start becomes e.g. START survival 25565 2048.
+// Resolve the port and heap from the registry so clients only choose a name.
 async fn action(
     State(c): State<App>,
     h: HeaderMap,
@@ -126,11 +133,15 @@ async fn action(
         "send" if admin => format!("SEND {name} {port} {body}"),
         _ => return Err(FORBIDDEN),
     };
+    // The supervisor acknowledges the request before Minecraft finishes
+    // loading. The console will show when the world is ready to join.
     rpc(&c.socket, line)
         .await
         .map_err(|e| (StatusCode::CONFLICT, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
+// The first WebSocket message carries the admin key. After authentication,
+// send a fresh console snapshot only when the supervisor's log tail changes.
 async fn console(ws: WebSocketUpgrade, State(c): State<App>, Path(name): Path<String>) -> Response {
     ws.max_message_size(256).on_upgrade(move |mut stream|async move{
  let Ok(Some(Ok(Message::Text(token))))=tokio::time::timeout(Duration::from_secs(5),stream.recv()).await else{return};

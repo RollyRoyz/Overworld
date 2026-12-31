@@ -44,6 +44,8 @@ function App() {
   const world = data?.servers.find((w) => w.name === name) ?? data?.servers[0];
   const id = world?.name;
   async function request(url: string, token: string, body?: string) {
+    // An empty string still selects POST for actions like Start and Stop.
+    // Omitting the body selects GET for dashboard refreshes.
     const response = await fetch("/api/servers" + url, {
       method: body === undefined ? "GET" : "POST",
       headers: {
@@ -83,6 +85,8 @@ function App() {
     output("");
   }, [id]);
   useEffect(() => {
+    // Keep the last 60 samples for this world. The API reports RSS in KiB
+    // and the chart displays MiB.
     if (world) samples((h) => [...h.slice(-59), world.rss / 1024]);
   }, [world]);
   useEffect(() => {
@@ -97,6 +101,8 @@ function App() {
           "/api/console/" +
           id,
       );
+      // Authenticate once per connection. Each message contains the whole
+      // recent log, so replace the displayed text to avoid duplicate lines.
       ws.onopen = () => ws.send(key);
       ws.onmessage = (e) => output(e.data);
       ws.onclose = () => {
@@ -105,6 +111,8 @@ function App() {
     }
     connect();
     return () => {
+      // Switching worlds closes the old socket intentionally. Prevent its
+      // close handler from reconnecting to the previous world's console.
       stopped = true;
       clearTimeout(timer);
       ws.close();
@@ -133,6 +141,8 @@ function App() {
       await refresh(key);
     });
   }
+  // The Start button calls act("start"). Follow the POST to action() in
+  // backend/src/main.rs, then rpc() in lib.rs and launch() in overworld.c.
   function act(op: string, text = "") {
     run(async () => {
       await request("/" + id + "/" + op, key, text);
