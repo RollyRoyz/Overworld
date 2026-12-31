@@ -214,8 +214,16 @@ static void stop(Server *s) {
   // and escalates to SIGTERM, then SIGKILL, if the child is still alive.
   if (!s->pid || s->phase)
     return;
-  if (!s->backup)
-    (void)write(s->in, "stop\n", 5);
+  if (!s->backup) {
+    ssize_t sent;
+    do {
+      sent = write(s->in, "stop\n", 5);
+    } while (sent < 0 && errno == EINTR);
+    // Keep the shutdown deadline even if the JVM's console pipe is full or closed.
+    if (sent != 5)
+      fprintf(stderr, "%s: could not send stop command: %s\n", s->name,
+              sent < 0 ? strerror(errno) : "short write");
+  }
   s->phase = 1;
   s->deadline = now() + 60;
 }
